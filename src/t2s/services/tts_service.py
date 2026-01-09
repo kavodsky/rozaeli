@@ -1,22 +1,17 @@
 import io
-import glob
 import logging
-import os
-import re
 import warnings
 from pathlib import Path
 from typing import Optional
-from unicodedata import normalize
 
-import numpy as np
 import soundfile as sf
 import torch
-from huggingface_hub import hf_hub_download
-from ipa_uk import ipa
 from styletts2_inference.models import StyleTTS2
-from ukrainian_word_stress import Stressifier, StressSymbol
 
-from core.config import get_settings
+from src.core.config import get_settings
+from src.t2s.components.style_extractor import StyleExtractor
+from src.t2s.components.text_processor import TextProcessor
+from src.t2s.components.voice_manager import VoiceManager
 
 # Suppress warnings from dependencies
 # These are known issues in ipa-uk/ukrainian-word-stress packages
@@ -46,48 +41,19 @@ class TTSService:
         device_str = self._settings.get_device()
         self._device = torch.device(device_str)
         
-        # Initialize stress marker (same as original app.py)
-        self._stressify = Stressifier()
-        
         # Set up voices directory
         if voices_dir is None:
             voices_dir = str(self._settings.get_voices_dir())
-        self._voices_dir = Path(voices_dir)
+        voices_dir_path = Path(voices_dir)
         
-        # Load all voices into a dictionary
-        self._voices: dict[str, torch.Tensor] = {}
-        self._load_voices()
+        # Initialize components
+        self._text_processor = TextProcessor()
+        self._voice_manager = VoiceManager(voices_dir_path, self._device)
+        self._style_extractor: Optional[StyleExtractor] = None
         
         logger.info("Initializing TTS service on device: %s", self._device)
-        logger.info("Voices directory: %s", self._voices_dir)
-        logger.info("Loaded %d voices", len(self._voices))
-
-    def _load_voices(self) -> None:
-        """Load all voice style files from the voices directory into a dictionary."""
-        if not self._voices_dir.exists():
-            logger.warning("Voices directory does not exist: %s", self._voices_dir)
-            logger.warning("Absolute path: %s", self._voices_dir.resolve())
-            return
-
-        # Find all .pt files in the voices directory
-        voice_files = glob.glob(os.path.join(str(self._voices_dir), "*.pt"))
-        logger.info("Found %d .pt files in voices directory", len(voice_files))
-        
-        if not voice_files:
-            logger.warning("No .pt files found in: %s", self._voices_dir)
-            logger.warning("Directory contents: %s", list(self._voices_dir.iterdir())[:10] if self._voices_dir.exists() else "N/A")
-        
-        for voice_path in sorted(voice_files):
-            try:
-                # Get voice name (filename without extension)
-                voice_name = Path(voice_path).stem
-                # Load the style tensor
-                # weights_only=False is safe here as these are trusted voice files from the repository
-                style = torch.load(voice_path, map_location=self._device, weights_only=False)
-                self._voices[voice_name] = style
-                logger.debug("Loaded voice: %s", voice_name)
-            except Exception as e:
-                logger.warning("Failed to load voice from %s: %s", voice_path, e)
+        logger.info("Voices directory: %s", voices_dir_path)
+        logger.info("Loaded %d voices", len(self._voice_manager.list_available_voices()))
 
     def _load_model(self) -> None:
         """Load the model if not already loaded."""
@@ -124,65 +90,13 @@ class TTSService:
                     self._style = None
                 logger.warning("No style file provided, model will use default style")
 
-    def _split_to_parts(self, text: str) -> list[str]:
-        """
-        Split text into parts by sentence boundaries.
-        
-        Matches the original app.py implementation.
-
-        Args:
-            text: Input text
-
-        Returns:
-            List of text parts
-        """
-        split_symbols = '.?!:'
-        parts = ['']
-        index = 0
-        for s in text:
-            parts[index] += s
-            if s in split_symbols and len(parts[index]) > 150:
-                index += 1
-                parts.append('')
-        return parts
-
-    def _preprocess_text(self, text: str) -> str:
-        """
-        Preprocess text for TTS synthesis.
-        
-        Matches the original app.py implementation:
-        1. Remove quotes
-        2. Replace + with stress symbol
-        3. Normalize unicode
-        4. Normalize dashes
-        5. Convert to IPA with stress marking
-
-        Args:
-            text: Input text
-
-        Returns:
-            Preprocessed IPA text
-        """
-        # Remove quotes
-        text = text.replace('"', '')
-        # Replace + with stress symbol (for manual stress marking)
-        text = text.replace('+', StressSymbol.CombiningAcuteAccent)
-        # Normalize unicode
-        text = normalize('NFKC', text)
-        # Normalize dashes
-        text = re.sub(r'[᠆‐‑‒–—―⁻₋−⸺⸻]', '-', text)
-        text = re.sub(r' - ', ': ', text)
-        # Convert to IPA with stress marking
-        ipa_text = ipa(self._stressify(text))
-        return ipa_text
-
     def synthesize(
         self,
         text: str,
         voice_name: Optional[str] = None,
         speed: float = 1.0,
         style_path: Optional[str] = None,
-        speaker_id: int = 0,  # Deprecated, kept for backward compatibility
+        speaker_id: int = 0,  # Deprecated, kept for backward compatibility  # noqa: ARG002
     ) -> tuple[bytes, int, float]:
         """
         Synthesize speech from text.
@@ -207,9 +121,10 @@ class TTSService:
         style_tensor = None
         
         # Priority: voice_name > style_path > default
-        if voice_name and voice_name in self._voices:
-            style_tensor = self._voices[voice_name]
-            logger.info("Using voice: %s", voice_name)
+        if voice_name:
+            style_tensor = self._voice_manager.get_voice(voice_name)
+            if style_tensor is not None:
+                logger.info("Using voice: %s", voice_name)
         elif style_path:
             # Load from file path
             try:
@@ -221,7 +136,7 @@ class TTSService:
         
         if style_tensor is None:
             # If no style provided, raise an error to prompt user to select a voice
-            available_voices = list(self._voices.keys())
+            available_voices = self._voice_manager.list_available_voices()
             raise ValueError(
                 f"No voice selected. Available voices: {available_voices}. "
                 "Please provide a voice_name parameter."
@@ -229,7 +144,7 @@ class TTSService:
 
         try:
             # Split text into parts (matches original app.py)
-            text_parts = self._split_to_parts(text)
+            text_parts = self._text_processor.split_to_parts(text)
             result_wav = []
 
             # Process each part
@@ -239,7 +154,7 @@ class TTSService:
                     continue
 
                 # Preprocess text (includes IPA conversion and stress marking)
-                processed_text = self._preprocess_text(part)
+                processed_text = self._text_processor.preprocess_text(part)
                 
                 # Skip if IPA conversion returned empty
                 if not processed_text:
@@ -293,6 +208,17 @@ class TTSService:
             logger.error("Error during synthesis: %s", e)
             raise
 
+    def _get_style_extractor(self) -> StyleExtractor:
+        """Get or create the style extractor instance."""
+        if self._style_extractor is None:
+            self._load_model()
+            if self._model is None:
+                raise RuntimeError("Model not loaded")
+            self._style_extractor = StyleExtractor(
+                self._model, self._device, self._settings.tts.sample_rate
+            )
+        return self._style_extractor
+
     def extract_style_from_audio(
         self, audio_path: str, sample_rate: Optional[int] = None
     ) -> torch.Tensor:
@@ -306,69 +232,9 @@ class TTSService:
         Returns:
             Style tensor that can be used for synthesis
         """
-        if sample_rate is None:
-            sample_rate = self._settings.tts.sample_rate
-            
         self._load_model()
-
-        if self._model is None:
-            raise RuntimeError("Model not loaded")
-
-        try:
-            # Load audio file
-            audio, sr = sf.read(audio_path)
-            logger.info("Loaded reference audio from %s (sample rate: %d Hz)", audio_path, sr)
-
-            # Convert to mono if stereo
-            if len(audio.shape) > 1:
-                audio = np.mean(audio, axis=1)
-
-            # Resample if necessary
-            if sr != sample_rate:
-                import librosa
-
-                audio = librosa.resample(audio, orig_sr=sr, target_sr=sample_rate)
-                logger.info("Resampled audio from %d Hz to %d Hz", sr, sample_rate)
-
-            # Convert to torch tensor
-            audio_tensor = torch.from_numpy(audio).float().to(self._device)
-
-            # Extract style using the model
-            # StyleTTS2 models typically have a method to extract style from audio
-            # The exact method name may vary, so we'll try common patterns
-            with torch.no_grad():
-                if hasattr(self._model, "extract_style"):
-                    style = self._model.extract_style(audio_tensor)
-                elif hasattr(self._model, "get_style"):
-                    style = self._model.get_style(audio_tensor)
-                elif hasattr(self._model, "style_encoder"):
-                    # If the model has a style encoder, use it directly
-                    style = self._model.style_encoder(audio_tensor.unsqueeze(0))
-                    if isinstance(style, torch.Tensor) and len(style.shape) > 1:
-                        style = style.squeeze(0)
-                else:
-                    # Fallback: try to call the model with the audio to extract style
-                    # This is a common pattern in StyleTTS2 implementations
-                    raise NotImplementedError(
-                        "Style extraction method not found. "
-                        "The model may need a specific method to extract styles from audio."
-                    )
-
-            # Ensure style is on the correct device and has the right shape
-            if isinstance(style, torch.Tensor):
-                style = style.to(self._device)
-                # Ensure it's 2D: (1, style_dim)
-                if len(style.shape) == 1:
-                    style = style.unsqueeze(0)
-                elif len(style.shape) > 2:
-                    style = style.squeeze()
-
-            logger.info("Style extracted successfully (shape: %s)", style.shape)
-            return style
-
-        except Exception as e:
-            logger.error("Error extracting style from audio: %s", e)
-            raise
+        extractor = self._get_style_extractor()
+        return extractor.extract_style_from_audio(audio_path, sample_rate)
 
     def save_style(self, style: torch.Tensor, output_path: str) -> None:
         """
@@ -378,18 +244,9 @@ class TTSService:
             style: Style tensor to save
             output_path: Path where to save the style file (.pt)
         """
-        try:
-            output_path = Path(output_path)
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-
-            # Move style to CPU before saving
-            style_cpu = style.cpu() if isinstance(style, torch.Tensor) else style
-            torch.save(style_cpu, output_path)
-            logger.info("Style saved to: %s", output_path)
-
-        except Exception as e:
-            logger.error("Error saving style: %s", e)
-            raise
+        self._load_model()
+        extractor = self._get_style_extractor()
+        extractor.save_style(style, output_path)
 
     def extract_and_save_style(
         self, audio_path: str, output_path: str, sample_rate: Optional[int] = None
@@ -405,9 +262,9 @@ class TTSService:
         Returns:
             Extracted style tensor
         """
-        style = self.extract_style_from_audio(audio_path, sample_rate)
-        self.save_style(style, output_path)
-        return style
+        self._load_model()
+        extractor = self._get_style_extractor()
+        return extractor.extract_and_save_style(audio_path, output_path, sample_rate)
 
     def download_voice_from_hf(
         self, repo_id: str, voice_filename: str, voice_name: Optional[str] = None
@@ -423,39 +280,7 @@ class TTSService:
         Returns:
             Path to the downloaded voice file
         """
-        try:
-            # Determine save name
-            if voice_name is None:
-                voice_name = Path(voice_filename).stem
-
-            # Download from HuggingFace
-            logger.info(
-                "Downloading voice '%s' from %s/%s",
-                voice_name,
-                repo_id,
-                voice_filename,
-            )
-            downloaded_path = hf_hub_download(
-                repo_id=repo_id,
-                filename=voice_filename,
-                local_dir=str(self._voices_dir),
-                local_dir_use_symlinks=False,
-            )
-
-            # Rename if needed
-            downloaded_path = Path(downloaded_path)
-            target_path = self._voices_dir / f"{voice_name}.pt"
-            if downloaded_path != target_path:
-                downloaded_path.rename(target_path)
-                logger.info("Voice saved as: %s", target_path)
-            else:
-                logger.info("Voice downloaded to: %s", target_path)
-
-            return target_path
-
-        except Exception as e:
-            logger.error("Error downloading voice from HuggingFace: %s", e)
-            raise
+        return self._voice_manager.download_voice_from_hf(repo_id, voice_filename, voice_name)
 
     def list_available_voices(self) -> list[str]:
         """
@@ -464,7 +289,7 @@ class TTSService:
         Returns:
             List of voice names (sorted)
         """
-        return sorted(self._voices.keys())
+        return self._voice_manager.list_available_voices()
     
     def get_voices_dict(self) -> dict[str, torch.Tensor]:
         """
@@ -473,7 +298,7 @@ class TTSService:
         Returns:
             Dictionary mapping voice names to style tensors
         """
-        return self._voices.copy()
+        return self._voice_manager.get_voices_dict()
 
     def get_voice_path(self, voice_name: str) -> Optional[Path]:
         """
@@ -485,11 +310,7 @@ class TTSService:
         Returns:
             Path to the voice file, or None if not found
         """
-        voice_name = voice_name.replace(".pt", "")
-        voice_path = self._voices_dir / f"{voice_name}.pt"
-        if voice_path.exists():
-            return voice_path
-        return None
+        return self._voice_manager.get_voice_path(voice_name)
 
     def load_voice(self, voice_name: str) -> bool:
         """
@@ -501,8 +322,9 @@ class TTSService:
         Returns:
             True if voice was loaded successfully, False otherwise
         """
-        if voice_name in self._voices:
-            self._style = self._voices[voice_name]
+        style_tensor = self._voice_manager.get_voice(voice_name)
+        if style_tensor is not None:
+            self._style = style_tensor
             logger.info("Voice '%s' loaded successfully", voice_name)
             return True
         else:

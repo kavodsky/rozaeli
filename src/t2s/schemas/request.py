@@ -1,6 +1,6 @@
 from pydantic import BaseModel, Field, field_validator
 
-from core.config import get_settings
+from src.core.config import get_settings
 
 
 class TTSRequest(BaseModel):
