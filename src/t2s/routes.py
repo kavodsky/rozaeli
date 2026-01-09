@@ -24,7 +24,7 @@ async def synthesize_speech(request: TTSRequest) -> TTSResponse:
     Convert text to speech.
 
     Args:
-        request: TTS request containing text and optional speaker_id
+        request: TTS request containing text, voice_name (or style_path), and speed
 
     Returns:
         TTS response with audio data, sample rate, and duration
@@ -33,7 +33,7 @@ async def synthesize_speech(request: TTSRequest) -> TTSResponse:
         service = get_tts_service()
         audio_data, sample_rate, duration = service.synthesize(
             text=request.text,
-            speaker_id=request.speaker_id,
+            voice_name=request.voice_name,
             speed=request.speed,
             style_path=request.style_path,
         )
@@ -45,6 +45,22 @@ async def synthesize_speech(request: TTSRequest) -> TTSResponse:
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"TTS synthesis failed: {str(e)}")
+
+
+@router.get("/voices")
+async def list_voices():
+    """
+    List all available voices.
+
+    Returns:
+        List of available voice names
+    """
+    try:
+        service = get_tts_service()
+        voices = service.list_available_voices()
+        return {"voices": voices, "count": len(voices)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to list voices: {str(e)}")
 
 
 @router.get("/audio/{request_id}")

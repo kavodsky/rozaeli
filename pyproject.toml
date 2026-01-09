@@ -7,6 +7,7 @@ dependencies = [
     "fastapi>=0.128.0",
     "uvicorn>=0.32.0",
     "pydantic>=2.0.0",
+    "pydantic-settings>=2.0.0",
     "torch>=2.0.0",
     "transformers>=4.40.0",
     "soundfile>=0.12.0",
@@ -21,6 +22,8 @@ dependencies = [
     "numpy<2.0.0",
     "accelerate>=0.26.0",
     "styletts2-inference @ git+https://github.com/patriotyk/styletts2-inference@105aed29fa1a7698d08d920986890e9bbd03447c",
+    "ipa-uk @ git+https://github.com/patriotyk/ipa-uk.git",
+    "ukrainian-word-stress @ git+https://github.com/patriotyk/ukrainian-word-stress.git",
 ]
 
 [project.optional-dependencies]
